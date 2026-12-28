@@ -33,7 +33,7 @@ async function fetchMeta(M) {
   if (m && Date.now() - m.at < 5 * 60000) return m.v;
   if (demo) return { init: Math.floor(Date.now() / 21600000) * 21600 - 21600, avail: 0 };
   try {
-    var r = await fetch(OM_META + M.meta + '/static/meta.json', { cache: 'no-store' });
+    var r = await fetchTimeout(OM_META + M.meta + '/static/meta.json', 10000);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     var j = await r.json();
     var v = { init: j.last_run_initialisation_time, avail: j.last_run_availability_time };
@@ -59,66 +59,93 @@ function gridWindow() {
   var t0 = Math.floor(Date.now() / 1000 / 10800) * 10800;
   return { start: t0 - 10800, end: t0 + 171 * 3600 }; // one extra step: Open-Meteo leaves the last 3-hour value empty
 }
+// A download in progress is described by a job: alive() is false once another model or map detail is chosen (the download
+// then stops, so it doesn't use up the allowance), and say(text) shows progress.
+function staleError() { var e = new Error('no longer needed'); e.stale = true; return e; }
 // Open-Meteo allows about 600 location-calls a minute. Map downloads keep a running count and wait for room
-// rather than running into the limit (each grid point is one call).
-var omSpent = [];
-async function omBudget(cost) {
+// rather than running into the limit (each grid point is one call). The count is saved so that reopening the app
+// doesn't forget what was just used.
+async function omBudget(cost, job) {
   for (;;) {
+    if (!job.alive()) throw staleError();
     var now = Date.now();
-    omSpent = omSpent.filter(function (x) { return now - x[0] < 61000; });
-    var used = omSpent.reduce(function (s, x) { return s + x[1]; }, 0);
-    if (!omSpent.length || used + cost <= 580) { omSpent.push([now, cost]); return; }
-    var left = Math.ceil((61000 - (now - omSpent[0][0])) / 1000);
-    el('map-note').textContent = 'Pacing requests for Open-Meteo\'s per-minute limit: ' + left + ' s…'; el('map-note').className = 'small muted';
-    await sleep(1000);
+    var spent = store.get('wx.omSpent', []).filter(function (x) { return now - x[0] < 61000 && x[0] <= now; });
+    var used = spent.reduce(function (s, x) { return s + x[1]; }, 0);
+    if (!spent.length || used + cost <= 580) { spent.push([now, cost]); store.set('wx.omSpent', spent); return; }
+    // when enough of the earlier requests are a minute old
+    var free = 580 - used, k = 0;
+    while (k < spent.length - 1 && free + spent[k][1] < cost) free += spent[k++][1];
+    job.say('Waiting ' + Math.max(1, Math.ceil((61000 - (now - spent[k][0])) / 1000)) + ' s for Open-Meteo\'s per-minute limit…');
+    await sleep(500);
   }
 }
 var rateUntil = 0;
-function rateWait(sec) {
+async function rateWait(sec, job) {
   rateUntil = Math.max(rateUntil, Date.now() + sec * 1000);
-  return new Promise(function (res) {
-    (function tick() {
-      var left = Math.ceil((rateUntil - Date.now()) / 1000);
-      if (left <= 0) { res(); return; }
-      el('map-note').textContent = 'Open-Meteo free limit reached. Retrying in ' + left + ' s…'; el('map-note').className = 'small muted';
-      setTimeout(tick, 1000);
-    })();
-  });
+  while (Date.now() < rateUntil) {
+    if (!job.alive()) throw staleError();
+    job.say('Open-Meteo free limit reached. Retrying in ' + Math.ceil((rateUntil - Date.now()) / 1000) + ' s…');
+    await sleep(500);
+  }
 }
-// all grid points, in chunks of 100 per request, 3 requests at a time; returns one array of locations per chunk
-async function fetchPoints(spec, M, win, vars) {
+function longLimit(e) { return e.status === 429 && /hourly|daily/i.test(e.reason || ''); }
+// one request: brief connection or server trouble is tried again twice, the per-minute limit is waited out
+async function fetchChunk(url, job) {
+  for (var tries = 0, waits = 0; ;) {
+    try { return await omFetch(url); }
+    catch (e) {
+      if (!job.alive()) throw staleError();
+      if (e.status === 429 && !longLimit(e) && waits < 3) {
+        waits++; log('Maps: Open-Meteo per-minute limit reached; waiting 62 seconds, then retrying');
+        await rateWait(62, job);
+      } else if ((!e.status || e.status >= 500) && tries < 2) {
+        tries++; log('Maps: ' + friendlyError(e) + '; trying again');
+        await sleep(tries * 1500);
+      } else throw e;
+    }
+  }
+}
+// all grid points, in chunks of 100 per request, 3 requests at a time; returns one array of locations per chunk.
+// The chunks of an unfinished download are kept (for the two latest), so trying again only asks for what is missing.
+var partials = new Map();
+async function fetchPoints(spec, M, win, vars, job) {
   var pts = [], j, i;
   for (j = 0; j < spec.ny; j++) for (i = 0; i < spec.nx; i++) pts.push([spec.lats[j], spec.lons[i]]);
   var CH = 100, chunks = [];
   for (var k = 0; k < pts.length; k += CH) chunks.push(pts.slice(k, k + CH));
-  var results = new Array(chunks.length), next = 0;
+  var pkey = [M.om, spec.step, win.start, win.end, job.run || 0, vars].join('|');
+  var results = partials.get(pkey) || new Array(chunks.length), failed = false;
+  partials.delete(pkey); partials.set(pkey, results);
+  while (partials.size > 2) partials.delete(partials.keys().next().value);
+  var todo = chunks.map(function (c, n) { return n; }).filter(function (n) { return !results[n]; });
+  var sub = { alive: function () { return !failed && job.alive(); }, say: job.say };
+  function progress() { job.say('Downloading ' + M.short + ': ' + results.filter(Boolean).length + ' of ' + chunks.length + ' parts…'); }
   async function worker() {
-    while (next < chunks.length) {
-      var c = next++;
+    while (todo.length && sub.alive()) {
+      var c = todo.shift();
       var lat = chunks[c].map(function (p) { return p[0]; }).join(',');
       var lon = chunks[c].map(function (p) { return p[1]; }).join(',');
       var url = OM_BASE + M.ep + '?latitude=' + lat + '&longitude=' + lon + '&hourly=' + vars + '&models=' + M.om +
         '&temperature_unit=fahrenheit&precipitation_unit=inch&wind_speed_unit=kn&timeformat=unixtime&timezone=GMT' +
         '&temporal_resolution=hourly_3&start_hour=' + isoHourUTC(win.start) + '&end_hour=' + isoHourUTC(win.end);
-      var arr;
-      await omBudget(chunks[c].length * Math.max(1, vars.split(',').length / 10));
-      try { arr = await omFetch(url); }
-      catch (e) {
-        if (e.status !== 429 || /hourly|daily/i.test(e.reason || '')) throw e;
-        log('Maps: Open-Meteo per-minute limit reached; waiting 62 seconds, then retrying');
-        await rateWait(62);
-        arr = await omFetch(url);
-      }
-      results[c] = Array.isArray(arr) ? arr : [arr];
+      try {
+        await omBudget(chunks[c].length * Math.max(1, vars.split(',').length / 10), sub);
+        var arr = await fetchChunk(url, sub);
+        results[c] = Array.isArray(arr) ? arr : [arr];
+      } catch (e) { failed = true; throw e; }
+      if (sub.alive()) progress();
     }
   }
+  progress();
   await Promise.all([worker(), worker(), worker()]);
+  if (!job.alive()) throw staleError();
+  partials.delete(pkey);
   return { results: results, CH: CH, npts: pts.length };
 }
 function val(a, x) { return a && a[x] != null ? a[x] : NaN; }
-async function fetchGrid(spec, useType, M, win) {
+async function fetchGrid(spec, useType, M, win, job) {
   var vars = 'pressure_msl,precipitation,temperature_2m,snowfall,geopotential_height_500hPa,geopotential_height_1000hPa,dew_point_2m,wind_speed_10m,wind_direction_10m' + (useType ? ',precipitation_type' : '');
-  var F = await fetchPoints(spec, M, win, vars), results = F.results, npts = F.npts;
+  var F = await fetchPoints(spec, M, win, vars, job), results = F.results, npts = F.npts;
   var first = pick(results[0][0].hourly, 'time'), nt = first.length;
   var d = {
     detail: effDetail(M), dom: DOM_KEY, ver: CACHE_VER, modelId: M.id, spec: spec, nt: nt, times: Float64Array.from(first), fetchedAt: Date.now(), win: win,
@@ -150,52 +177,70 @@ async function fetchGrid(spec, useType, M, win) {
 
 // opts.force: download even if the saved run is current. Otherwise the saved run is shown at once and replaced
 // only when Open-Meteo says a newer run is available.
-var gridCheckedAt = 0;
-async function loadGrid(opts) {
-  opts = opts || {};
+// Start-up, returning to the app and the timer can all ask at the same moment: they share one download. (Two at once
+// would each use half of Open-Meteo's per-minute allowance and both would stall for a minute.)
+var gridCheckedAt = 0, gridRetryAt = 0, gridFails = 0, gridBusy = '', gridJobs = {};
+function gridJobKey() { var M = curModel(); return M.id + '|' + effDetail(M) + '|' + demo; }
+function loadGrid(opts) {
+  var k = gridJobKey();
+  if (!gridJobs[k]) {
+    gridJobs[k] = loadGridNow(opts || {}, k).catch(function (e) { log('Maps error: ' + friendlyError(e)); }).then(function () {
+      delete gridJobs[k];
+      if (gridJobKey() === k) { gridBusy = ''; scheduleRender(); }
+    });
+  }
+  return gridJobs[k];
+}
+// time to look for a new run? After a failed download: 1, 2, 5, then every 15 minutes.
+function gridDue(ms) { return gridRetryAt ? Date.now() > gridRetryAt : Date.now() - gridCheckedAt > ms; }
+async function loadGridNow(opts, jobKey) {
   var M = curModel(), spec = gridSpec(effDetail(M)), key = 'grid-' + M.id;
-  gridNote = '';
+  function alive() { return gridJobKey() === jobKey; }
+  gridNote = ''; gridRetryAt = 0;
   if (demo) { gridData = makeDemoGrid(spec, M); prepareGrid(gridData); gridNote = 'DEMO data (not real forecasts)'; gridCheckedAt = Date.now(); return; }
-  function usable(c) { return c && c.ver === CACHE_VER && c.detail === effDetail(M) && c.dom === DOM_KEY && c.modelId === M.id; }
-  var cached = (gridData && gridData.modelId === M.id && usable(gridData)) ? gridData : await idb.get(key);
-  if (M.id !== modelId) return;
+  function usable(c) { return c && c.ver === CACHE_VER && c.model !== 'demo' && c.detail === effDetail(M) && c.dom === DOM_KEY && c.modelId === M.id; }
+  var cached = usable(gridData) ? gridData : await idb.get(key);
+  if (!alive()) return;
   var covers = usable(cached) && cached.times[cached.times.length - 1] > Date.now() / 1000 + 24 * 3600;
   if (covers && gridData !== cached) { gridData = cached; prepareGrid(cached); scheduleRender(); log(M.short + ': showing saved ' + (runText(cached.runInit) || 'data from ' + fmtClock(cached.fetchedAt))); }
-  else if (covers) prepareGrid(cached); // time moves on: rebuild the frame list
+  else if (covers) { prepareGrid(cached); scheduleRender(); } // time moves on: rebuild the frame list
   var meta = await fetchMeta(M), need = !covers || !!opts.force;
-  if (M.id !== modelId) return;
+  if (!alive()) return;
   if (!need) {
     if (meta) need = meta.avail > (cached.metaAvail || cached.fetchedAt / 1000);
     else need = Date.now() - cached.fetchedAt > GRID_TTL;
   }
   gridCheckedAt = Date.now();
-  if (!need) { log(M.short + ': saved ' + (runText(cached.runInit) || 'run') + ' is the latest'); return; }
+  if (!need) { gridFails = 0; log(M.short + ': saved ' + (runText(cached.runInit) || 'run') + ' is the latest'); return; }
   var useType = !!M.type && store.get('wx.hasType', true), win = gridWindow();
+  var job = { alive: alive, run: meta ? meta.init : 0, say: function (t) { if (alive() && gridBusy !== t) { gridBusy = t; scheduleRender(); } } };
   try {
     var d;
     try {
-      d = await fetchGrid(spec, useType, M, win);
+      d = await fetchGrid(spec, useType, M, win, job);
     } catch (e) {
       if (useType && /precipitation_type|variable/i.test(e.message || '')) {
         log('Maps: precipitation type not offered; retrying without it (type will be estimated)');
         useType = false; store.set('wx.hasType', false);
-        d = await fetchGrid(spec, false, M, win);
+        d = await fetchGrid(spec, false, M, win, job);
       } else { throw e; }
     }
     if (meta) { d.runInit = meta.init; d.metaAvail = meta.avail; }
     idb.set(key, d);
     log(M.short + ': fetched ' + spec.nx * spec.ny + ' points, ' + d.nt + ' times' + (meta ? ', ' + runText(meta.init) : '') + (d.hasType ? ', with precip type' : ', type from snowfall'));
-    if (M.id !== modelId) return;
-    gridData = d; prepareGrid(d);
+    if (!alive()) return;
+    gridFails = 0; gridData = d; prepareGrid(d);
   } catch (e) {
+    if (e.stale || !alive()) { log(M.short + ': download stopped (another map was chosen)'); return; }
     log(M.short + ' error: ' + friendlyError(e));
-    if (M.id !== modelId) return;
+    gridRetryAt = Date.now() + (longLimit(e) ? 15 : [1, 2, 5, 15][Math.min(gridFails++, 3)]) * 60000;
     if (usable(cached)) {
       if (gridData !== cached) { gridData = cached; prepareGrid(cached); }
       gridNote = 'Showing saved ' + (runText(cached.runInit) || 'run from ' + fmtClock(cached.fetchedAt)) + ' (could not refresh: ' + friendlyError(e) + ')';
     } else {
       gridData = null; gridNote = 'Could not load ' + M.short + ' data: ' + friendlyError(e);
     }
+    gridNote += ' · trying again at ' + fmtClock(gridRetryAt);
   }
 }
 
@@ -347,7 +392,8 @@ async function ensureKuchera() {
       else {
         // Upper-air temperatures vary smoothly, so they come from the 0.5° grid (about 150 points) and are blended onto the map grid.
         var cs = gridSpec('standard'), ncs = cs.nx * cs.ny;
-        var F = await fetchPoints(cs, M, d.win, 'temperature_925hPa,temperature_850hPa,temperature_700hPa,temperature_600hPa,temperature_500hPa');
+        var F = await fetchPoints(cs, M, d.win, 'temperature_925hPa,temperature_850hPa,temperature_700hPa,temperature_600hPa,temperature_500hPa',
+          { alive: function () { return gridData === d; }, run: d.fetchedAt, say: function (t) { if (gridData === d && kuchNote !== t) { kuchNote = t; scheduleRender(); } } });
         var tc = new Float32Array(ncs * nt);
         F.results.forEach(function (arr, ci) {
           arr.forEach(function (loc, q) {
@@ -388,7 +434,11 @@ async function ensureKuchera() {
     if (gridData !== d) return;
     der.ck = ck; kuchNote = '';
   } catch (e) {
+    if (e.stale) return;
     log('Kuchera data error: ' + friendlyError(e));
     kuchNote = 'Could not load the Kuchera data (' + friendlyError(e) + '); showing 10:1.';
-  } finally { kuchBusy = false; scheduleRender(); }
+  } finally {
+    kuchBusy = false; scheduleRender();
+    if (gridData && gridData !== d) { kuchNote = ''; if (useKuch()) ensureKuchera(); } // the map changed meanwhile
+  }
 }

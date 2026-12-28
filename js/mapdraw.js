@@ -275,6 +275,7 @@ function renderMap() {
   var W = Math.floor(wrap.getBoundingClientRect().width) || 340, H = Math.round(W / MAP_ASPECT);
   var ctx = sizeCanvas(cv, W, H);
   ensureLayers(W, H);
+  var waiting = '';
   ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H);
   if (d && d.steps && d.steps.length) {
     var g = stepGrids(d, stepIdx);
@@ -300,17 +301,18 @@ function renderMap() {
     }
   } else {
     ctx.drawImage(layers.base, 0, 0, W, H);
-    ctx.fillStyle = '#5d6b79'; ctx.font = '14px -apple-system, system-ui, sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(d ? 'No forecast steps available' : (/could not/i.test(gridNote) ? 'Forecast data unavailable' : 'Loading ' + curModel().short + ' data…'), W / 2, H / 2);
+    waiting = d ? 'No forecast steps available' : (/could not/i.test(gridNote) ? 'Forecast data unavailable' : (gridBusy || 'Loading ' + curModel().short + ' data…'));
   }
   ctx.drawImage(layers.top, 0, 0, W, H);
+  if (waiting) noData(ctx, W, waiting);
   drawLegend(W);
   updateTimeUI();
 }
 function noData(ctx, W, msg) {
-  ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fillRect(W / 2 - 140, 8, 280, 28);
-  ctx.fillStyle = '#5d6b79'; ctx.font = '13px -apple-system, system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(msg, W / 2, 22); ctx.textBaseline = 'alphabetic';
+  ctx.font = '13px -apple-system, system-ui, sans-serif'; var bw = Math.min(W - 8, Math.max(280, ctx.measureText(msg).width + 24));
+  ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.fillRect((W - bw) / 2, 8, bw, 28);
+  ctx.fillStyle = '#3d4956'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(msg, W / 2, 22, bw - 8); ctx.textBaseline = 'alphabetic';
 }
 function drawPressure(ctx, g, W, H, opt) {
   if (opt.thick !== false && g.th) {
@@ -387,7 +389,7 @@ function updateTimeUI() {
   var d = gridData, sl = el('slider'), lab = el('time-label'), note = el('map-note'), sub = el('map-sub'), V = viewDef(view);
   sub.textContent = useKuch() ? V.subK : V.sub;
   el('snow-seg').hidden = view !== 'asnow';
-  var msg = gridNote || kuchNote || '';
+  var msg = gridBusy || gridNote || kuchNote || '';
   if (d && d.steps && d.steps.length) {
     sl.max = d.steps.length - 1; sl.value = stepIdx; sl.disabled = false;
     var s = d.steps[stepIdx];
@@ -438,8 +440,7 @@ async function switchModel(id) {
   var oldT = gridData && gridData.steps && gridData.steps[stepIdx] ? gridData.steps[stepIdx].t : null;
   stopPlay(); modelId = id; store.set('wx.model', id);
   el('model-chip').textContent = curModel().short;
-  gridData = null; gridNote = ''; kuchNote = ''; stepCache.clear(); clearFrames(); scheduleRender();
-  el('map-note').textContent = 'Loading ' + curModel().short + '…'; el('map-note').className = 'small muted';
+  gridData = null; gridNote = ''; gridBusy = ''; gridFails = 0; kuchNote = ''; stepCache.clear(); clearFrames(); scheduleRender();
   await loadGrid({});
   if (id !== modelId) return;
   if (oldT && gridData && gridData.steps && gridData.steps.length) {

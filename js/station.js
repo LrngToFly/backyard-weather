@@ -48,7 +48,7 @@ function heatIndexF(t, rh) {
 async function loadAmbient(wuErr) {
   if (!settings.ambientApiKey || !settings.ambientAppKey) return false;
   try {
-    var r = await fetch(AMB_BASE + 'devices?applicationKey=' + encodeURIComponent(settings.ambientAppKey) + '&apiKey=' + encodeURIComponent(settings.ambientApiKey), { cache: 'no-store' });
+    var r = await fetchTimeout(AMB_BASE + 'devices?applicationKey=' + encodeURIComponent(settings.ambientAppKey) + '&apiKey=' + encodeURIComponent(settings.ambientApiKey), 20000);
     if (r.status === 401 || r.status === 403) throw new Error('Ambient Weather rejected the keys (HTTP ' + r.status + ')');
     if (!r.ok) throw new Error('Ambient Weather HTTP ' + r.status);
     var list = await r.json(), dev = (list || []).filter(function (x) { return x && x.lastData; })[0];

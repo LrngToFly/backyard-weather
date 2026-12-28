@@ -20,7 +20,7 @@ async function loadRadar(force) {
   if (radarView === 'sat') loadSat(force);
   if (!force && radar.frames.length && Date.now() - radar.at < 4 * 60000) return;
   try {
-    var r = await fetch(RADAR_META, { cache: 'no-store' });
+    var r = await fetchTimeout(RADAR_META, 20000);
     if (!r.ok) throw new Error('Iowa Mesonet HTTP ' + r.status);
     var valid = Date.parse((await r.json()).meta.valid) / 1000;
     var S = radarSize(), px = Math.min(1400, Math.round(S.W * dprNow()));
@@ -32,7 +32,9 @@ async function loadRadar(force) {
     radar.frames = RADAR_AGES.map(function (m) {
       var img = new Image(), f = { t: valid - m * 60, img: img, ok: false };
       img.onload = function () { f.ok = true; if (radar.frames.indexOf(f) === radar.idx || !radar.timer) drawRadar(); };
-      img.src = base + '&LAYERS=nexrad-n0q' + (m ? '-m' + pad2(m) + 'm' : '') + '&v=' + valid; // v: a new address for each scan, so nothing stale is reused
+      var tries = 0, src = base + '&LAYERS=nexrad-n0q' + (m ? '-m' + pad2(m) + 'm' : '') + '&v=' + valid; // v: a new address for each scan, so nothing stale is reused
+      img.onerror = function () { if (tries++ < 2) setTimeout(function () { img.src = src + '&r=' + tries; }, tries * 2000); }; // a frame that fails is tried twice more
+      img.src = src;
       return f;
     });
     if (!radar.timer) radar.idx = radar.frames.length - 1;

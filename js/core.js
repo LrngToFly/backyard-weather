@@ -112,7 +112,7 @@ async function wuFetch(path, extra, soft) {
   if (wuPausedUntil()) { var e = new Error(wuPauseMsg()); e.paused = true; throw e; }
   var url = wuUrl(path, extra), p = wuInflight[url];
   if (!p) {
-    p = wuInflight[url] = fetch(url, { cache: 'no-store' }).then(function (r) {
+    p = wuInflight[url] = fetchTimeout(url, 25000).then(function (r) {
       if (!soft && (r.status === 401 || r.status === 403 || r.status === 429)) {
         var d = new Date(); store.set('wx.wuPause', Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
         log('Weather Underground refused the key (HTTP ' + r.status + '); pausing its requests until ' + new Date(wuPausedUntil()).toLocaleTimeString());
@@ -124,44 +124,51 @@ async function wuFetch(path, extra, soft) {
   return (await p).clone(); // each caller reads its own copy of the answer
 }
 
-// IndexedDB key/value store for the larger saved data (maps, station history)
+// IndexedDB key/value store for the larger saved data (maps, station history).
+// iOS can drop the connection while the app is in the background; then every read and write fails until it is
+// reopened, so a failed or unanswered operation is tried once more on a new connection.
+function within(p, ms) {
+  return new Promise(function (res, rej) {
+    var t = setTimeout(function () { rej(new Error('no answer from storage')); }, ms);
+    p.then(function (v) { clearTimeout(t); res(v); }, function (e) { clearTimeout(t); rej(e); });
+  });
+}
 var idb = {
-  db: null,
+  conn: null,
   open: function () {
-    return new Promise(function (res) {
-      try {
+    var self = this;
+    if (!self.conn) {
+      var c = self.conn = within(new Promise(function (res, rej) {
         var r = indexedDB.open('wx', 1);
         r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
-        r.onsuccess = function () { res(r.result); };
-        r.onerror = function () { res(null); };
-      } catch (e) { res(null); }
-    });
+        r.onsuccess = function () { r.result.onclose = function () { if (self.conn === c) self.conn = null; }; res(r.result); };
+        r.onerror = function () { rej(r.error); };
+      }), 5000);
+    }
+    return self.conn;
   },
-  ready: async function () { if (!this.db) this.db = await this.open(); return this.db; },
-  get: async function (k) {
-    var db = await this.ready(); if (!db) return null;
-    return new Promise(function (res) {
-      try { var q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = function () { res(q.result || null); }; q.onerror = function () { res(null); }; } catch (e) { res(null); }
-    });
+  run: async function (mode, op, none) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var c = null;
+      try {
+        c = this.open();
+        var db = await c;
+        return await within(new Promise(function (res, rej) {
+          var tx = db.transaction('kv', mode), q = op(tx.objectStore('kv'));
+          tx.oncomplete = function () { res(q.result); };
+          tx.onabort = tx.onerror = function () { rej(tx.error || q.error); };
+        }), 10000);
+      } catch (e) {
+        if (this.conn === c) this.conn = null;
+        if (attempt) log('Saved data: ' + ((e && e.message) || e));
+      }
+    }
+    return none;
   },
-  set: async function (k, v) {
-    var db = await this.ready(); if (!db) return;
-    return new Promise(function (res) {
-      try { var tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = function () { res(); }; tx.onerror = function () { res(); }; } catch (e) { res(); }
-    });
-  },
-  del: async function (k) {
-    var db = await this.ready(); if (!db) return;
-    return new Promise(function (res) {
-      try { var tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = function () { res(); }; tx.onerror = function () { res(); }; } catch (e) { res(); }
-    });
-  },
-  keys: async function () {
-    var db = await this.ready(); if (!db) return [];
-    return new Promise(function (res) {
-      try { var q = db.transaction('kv').objectStore('kv').getAllKeys(); q.onsuccess = function () { res(q.result || []); }; q.onerror = function () { res([]); }; } catch (e) { res([]); }
-    });
-  }
+  get: async function (k) { return (await this.run('readonly', function (s) { return s.get(k); }, null)) || null; },
+  set: async function (k, v) { await this.run('readwrite', function (s) { return s.put(v, k); }); },
+  del: async function (k) { await this.run('readwrite', function (s) { return s.delete(k); }); },
+  keys: async function () { return (await this.run('readonly', function (s) { return s.getAllKeys(); }, [])) || []; }
 };
 
 // ---------------------------------------------------------------- diagnostics
@@ -175,14 +182,21 @@ function log(msg) {
 }
 function friendlyError(e) {
   var m = (e && e.message) || String(e);
+  if (e && e.name === 'AbortError') return 'No answer in time';
   if ((e && e.name === 'TypeError') || /Load failed|Failed to fetch|NetworkError/i.test(m)) {
     return 'Could not connect (' + m + '). Either there is no internet, or the site refuses requests from a web page.';
   }
   if (e && e.status === 429) return 'Open-Meteo\'s free limit was reached (' + (e.reason || 'too many requests') + '). Wait a minute, then tap refresh.';
   return m;
 }
-async function omFetch(url) {
-  var r = await fetch(url, { cache: 'no-store' });
+// every request has a time limit (which also covers reading the answer), so one that hangs can't hold up the app
+function fetchTimeout(url, ms, opts) {
+  var ac = new AbortController();
+  setTimeout(function () { ac.abort(); }, ms);
+  return fetch(url, Object.assign({ cache: 'no-store', signal: ac.signal }, opts || {}));
+}
+async function omFetch(url, ms) {
+  var r = await fetchTimeout(url, ms || 25000);
   if (!r.ok) {
     var reason = '';
     try { var j = await r.json(); reason = j.reason || ''; } catch (e) { /* ignore */ }

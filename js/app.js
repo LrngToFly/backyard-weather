@@ -118,11 +118,14 @@ async function refreshAll(opts) {
   refreshing = true;
   var btn = el('refresh'); btn.classList.add('spin');
   try {
-    await Promise.all([loadStation(), loadPoint(!!opts.force), loadGrid({ force: !!opts.force }), loadHistory(histOffset === 0),loadAlerts(true), loadAQ(!!opts.force), loadRadar(true)]);
-    renderPoint(); updateCompare(); scheduleRender();
-    afterStation();
+    // each part is drawn as soon as it arrives, so a slow one never holds up the others
+    await Promise.all([
+      Promise.all([loadStation(), loadHistory(histOffset === 0)]).then(function () { afterStation(); }), refreshPoint(!!opts.force),
+      loadGrid({ force: !!opts.force }), loadAlerts(true), loadAQ(!!opts.force), loadRadar(true)
+    ]);
   } finally { refreshing = false; btn.classList.remove('spin'); }
 }
+async function refreshPoint(force) { await loadPoint(force); renderPoint(); updateCompare(); }
 // things that need the station's history: rain totals and the scorecard (they fill in quietly in the background)
 async function afterStation() {
   await loadObsStore(); renderRainTotals();
@@ -213,11 +216,12 @@ function init() {
     if (document.visibilityState !== 'visible') return;
     if (isIdle()) { lastActive = Date.now(); showIdle(); }
     renderDaylight();
+    if (refreshing) return; // start-up or a refresh is already loading everything
     if (!station || Date.now() - station.fetchedAt > 60000) loadStation();
     if (histOffset === 0 && Date.now() - histFetchedAt > 240000) loadHistory(true);
     loadAlerts(false); loadAQ(false); loadRadar(false);
-    if (!demo && Date.now() - gridCheckedAt > 10 * 60000) loadGrid({}).then(scheduleRender);
-    if (!demo && Date.now() - pointFetchedAt > 3600000) loadPoint(false).then(function () { renderPoint(); updateCompare(); });
+    if (!demo && gridDue(10 * 60000)) loadGrid({});
+    if (!demo && pointDue()) refreshPoint(false);
     afterStation();
   });
   setInterval(function () {
@@ -229,7 +233,8 @@ function init() {
     }
     renderDaylight(); loadStation(); loadAlerts(false); loadRadar(false);
     if (histOffset === 0 && Date.now() - histFetchedAt > 290000) loadHistory(true);
-    if (!demo && Date.now() - gridCheckedAt > 15 * 60000) loadGrid({}).then(scheduleRender);
+    if (!demo && gridDue(15 * 60000)) loadGrid({});
+    if (!demo && pointDue()) refreshPoint(false);
   }, 60000);
   if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', renderAll);
   renderStation(settings.apiKey || demo ? undefined : 'nokey');

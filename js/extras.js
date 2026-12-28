@@ -9,7 +9,7 @@ async function loadAlerts(force) {
   if (demo) { alertList = makeDemoAlerts(); alertsAt = Date.now(); renderAlerts(); return; }
   var L = homeLoc();
   try {
-    var r = await fetch(NWS_BASE + 'alerts/active?point=' + L.lat.toFixed(4) + ',' + L.lon.toFixed(4), { headers: { Accept: 'application/geo+json' }, cache: 'no-store' });
+    var r = await fetchTimeout(NWS_BASE + 'alerts/active?point=' + L.lat.toFixed(4) + ',' + L.lon.toFixed(4), 20000, { headers: { Accept: 'application/geo+json' } });
     if (!r.ok) throw new Error('NWS HTTP ' + r.status);
     var j = await r.json();
     var rank = { Extreme: 0, Severe: 1, Moderate: 2, Minor: 3 };
@@ -56,10 +56,6 @@ function anRow(o) {
     cat: num((typeof c === 'object' && (c.Number || c.number)) || f('categoryNumber', 'CategoryNumber')),
     catName: (typeof c === 'object' ? (c.Name || c.name) : null) || f('aqiCategoryName', 'categoryName', 'CategoryName')
   };
-}
-function fetchTimeout(url, ms) {
-  var ac = new AbortController(), t = setTimeout(function () { ac.abort(); }, ms);
-  return fetch(url, { cache: 'no-store', signal: ac.signal }).finally(function () { clearTimeout(t); });
 }
 function niceParam(p) { return p === 'O3' || p === 'OZONE' ? 'ozone' : p === 'PM2.5' ? 'fine particles (PM2.5)' : p === 'PM10' ? 'PM10' : p; }
 async function loadAQ(force) {
@@ -131,7 +127,7 @@ async function loadScore(force) {
       var L = homeLoc(), vars = SCORE_LEADS.map(function (n) { return 'temperature_2m_previous_day' + n + ',precipitation_previous_day' + n; }).join(',') + ',snowfall_previous_day1';
       var oms = PT_MODELS.map(function (m) { return m.om; });
       var j = await omFetch(OM_PREV + '?latitude=' + L.lat.toFixed(3) + '&longitude=' + L.lon.toFixed(3) + '&hourly=' + vars + '&models=' + oms.join(',') +
-        '&past_days=62&forecast_days=0&temperature_unit=fahrenheit&precipitation_unit=inch&timeformat=unixtime&timezone=GMT');
+        '&past_days=62&forecast_days=0&temperature_unit=fahrenheit&precipitation_unit=inch&timeformat=unixtime&timezone=GMT', 60000);
       fc = { day: today, station: settings.stationId, times: j.hourly.time, v: {}, p: {}, s: {} };
       PT_MODELS.forEach(function (m) {
         fc.v[m.id] = {}; fc.p[m.id] = {}; fc.s[m.id] = j.hourly['snowfall_previous_day1_' + m.om] || [];

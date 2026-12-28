@@ -11,9 +11,12 @@ var ptModelId = store.get('wx.ptmodel', 'ecmwf'), pointCache = {}, pointFetchedA
 if (!PT_MODELS.some(function (m) { return m.id === ptModelId; })) ptModelId = 'ecmwf';
 function curPt() { return PT_MODELS.filter(function (m) { return m.id === ptModelId; })[0]; }
 
+var pointTriedAt = 0;
+function pointDue() { return Date.now() - pointFetchedAt > 3600000 && Date.now() - pointTriedAt > 2 * 60000; } // hourly; 2 minutes after a failure
 async function loadPoint(force) {
   if (demo) { PT_MODELS.forEach(function (m) { pointCache[m.id] = makeDemoPoint(m.id); }); pointData = pointCache[ptModelId]; return; }
   if (!force && pointFetchedAt && Date.now() - pointFetchedAt < 3600000) { pointData = pointCache[ptModelId] || null; return; }
+  pointTriedAt = Date.now();
   var L = homeLoc(), oms = PT_MODELS.map(function (m) { return m.om; });
   function url(list) {
     return OM_BASE + 'forecast?latitude=' + L.lat.toFixed(3) + '&longitude=' + L.lon.toFixed(3) + '&hourly=temperature_2m,precipitation,pressure_msl&models=' + list.join(',') +
