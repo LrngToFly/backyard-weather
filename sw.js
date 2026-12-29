@@ -22,15 +22,22 @@ function keyFor(req) {
   if (req.mode === 'navigate' || /\/index\.html$/.test(u.pathname)) u.pathname = u.pathname.replace(/index\.html$/, '');
   return u.href;
 }
+// Matching ETags mean the same file, but different ones don't mean a different file: GitHub's servers can each give
+// an identical file their own ETag. So then the contents are compared.
 async function differs(a, b) {
   if (!a || !b) return true;
   var ea = a.headers.get('etag'), eb = b.headers.get('etag');
-  if (ea && eb) return ea !== eb;
+  if (ea && ea === eb) return false;
   return (await a.clone().text()) !== (await b.clone().text());
 }
 async function tellPages() {
   var list = await self.clients.matchAll({ type: 'window' });
   list.forEach(function (c) { c.postMessage({ type: 'updated' }); });
+}
+// the page is told once, when every file being checked is done, so Reload gets the whole new version
+var checking = 0, changed = false;
+function checkDone() {
+  if (--checking === 0 && changed) { changed = false; return tellPages(); }
 }
 self.addEventListener('fetch', function (e) {
   var req = e.request, url = new URL(req.url);
@@ -39,12 +46,13 @@ self.addEventListener('fetch', function (e) {
   e.respondWith((async function () {
     var cache = await caches.open(CACHE), saved = await cache.match(key);
     var compare = saved ? saved.clone() : null; // the page reads `saved`; a response can only be read once
+    checking++;
     var fresh = fetch(req.url.split('?')[0].replace(/#.*$/, ''), { cache: 'no-cache' }).then(async function (res) {
       if (!res.ok) return res;
-      if (compare && await differs(compare, res)) { await cache.put(key, res.clone()); tellPages(); }
+      if (compare && await differs(compare, res)) { await cache.put(key, res.clone()); changed = true; }
       else if (!saved) await cache.put(key, res.clone());
       return res;
-    }).catch(function () { return null; });
+    }).catch(function () { return null; }).then(async function (res) { await checkDone(); return res; });
     if (saved) { e.waitUntil(fresh); return saved; }
     return (await fresh) || new Response('Offline and not saved yet', { status: 503, statusText: 'Offline' });
   })());
